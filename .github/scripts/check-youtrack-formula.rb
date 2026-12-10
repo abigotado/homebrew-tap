@@ -1,74 +1,142 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Classifies Formula/youtrack-agent-cli.rb as the legacy source build or the
-# Developer ID signed binary formula, and fails closed on anything else.
+# Classifies Formula/youtrack-agent-cli.rb and fails closed on anything else.
+#
+# source: the pinned, temporary exemption for the current source-build formula.
+#   The text must hash to SOURCE_FORMULA_SHA256. The PR that switches the formula
+#   to the signed binary removes this branch.
+# binary: the formula must match the template exactly, byte for byte, with only
+#   the template's @@TOKEN@@ values varying and each constrained to the pattern
+#   its renderer (agent-clis .github/scripts/render-tap-formula.rb) validates.
+#   The binary formula is produced by that renderer, so anything else is refused.
+#
+# The template copy in .github/templates/ must be updated together with the
+# agent-clis template, and SIGNING_* below with tools/sign-release/config.json.
+#
+# The printed values are regex-constrained, so they are safe to append to
+# GITHUB_OUTPUT.
+require "digest"
+
 module YoutrackFormula
   class Error < StandardError; end
 
-  BASE = "https://github.com/abigotado/agent-clis"
-  SOURCE_HOMEPAGE = BASE
-  BINARY_HOMEPAGE = "#{BASE}/tree/main/youtrack-agent-cli"
-  LIVECHECK_URL = "#{BASE}.git"
-  ARCHIVE_PREFIX = "#{BASE}/archive/refs/tags/youtrack-agent-cli/v"
-  ARCHIVE_SUFFIX = /\A\d+\.\d+\.\d+\.tar\.gz\z/
-  RELEASE_URL = %r{\Ahttps://github\.com/abigotado/agent-clis/releases/download/youtrack-agent-cli/v(\d+\.\d+\.\d+)/youtrack-agent-cli_\1_darwin_(arm64|amd64)\.tar\.gz\z}
-  GOPROXY_URL = %r{\Ahttps://proxy\.golang\.org/[^\s"]+\.zip\z}
-  URL_PATTERN = %r{https?://[^\s"']*}
+  # Temporary exemption: SHA-256 of the exact bytes of the current source-build
+  # formula. The PR that switches the formula to the signed binary removes it.
+  SOURCE_FORMULA_SHA256 = "b946d2872845a434aa51ffe4a14bda7972353366cef14da8b53d32bec7be227e"
+
+  URL_PREFIX = "https://github.com/abigotado/agent-clis/releases/download/"
+  TAG_PREFIX = "youtrack-agent-cli/v"
+  TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+  TOKEN = /@@([A-Z0-9_]+)@@/.freeze
+  OUTPUT_KEYS = %w[version arm64_url arm64_sha256 amd64_url amd64_sha256].freeze
+
+  # The tokens the renderer knows; a template must use exactly these.
+  TOKENS = %w[
+    AMD64_SHA256 AMD64_URL ARM64_SHA256 ARM64_URL CERT_SHA1 COMMIT COMMIT_TIME
+    IDENTIFIER TEAM VERSION
+  ].freeze
+
+  # Same values as agent-clis tools/sign-release/config.json (cert_sha1 lowercase,
+  # as the renderer downcases it).
+  FIXED = {
+    "IDENTIFIER" => "dev.abigotado.youtrack-agent-cli",
+    "TEAM" => "5XCS9FFW5Z",
+    "CERT_SHA1" => "7b35c31607418a25a53010e73cb997c119f0a853",
+  }.freeze
+
+  # The same patterns as the renderer, unanchored; the whole formula is anchored.
+  PATTERNS = {
+    "VERSION" => '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)',
+    "COMMIT" => "[0-9a-f]{40}",
+    "COMMIT_TIME" => "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+    "AMD64_SHA256" => "[0-9a-f]{64}",
+    "ARM64_SHA256" => "[0-9a-f]{64}",
+    "AMD64_URL" => 'https://github\.com/abigotado/agent-clis/releases/download/[A-Za-z0-9._~%/-]+',
+    "ARM64_URL" => 'https://github\.com/abigotado/agent-clis/releases/download/[A-Za-z0-9._~%/-]+',
+  }.freeze
 
   module_function
 
-  def classify(text)
-    urls = text.scan(URL_PATTERN)
-    insecure = urls.reject { |url| url.start_with?("https://") }
-    raise Error, "non-https URL: #{insecure.first}" unless insecure.empty?
+  def classify(text, template)
+    raise Error, "formula must be a string" unless text.is_a?(String) && template.is_a?(String)
 
-    releases = urls.select { |url| RELEASE_URL.match?(url) }
-    archives = urls.select { |url| url.start_with?(ARCHIVE_PREFIX) }
-    raise Error, "mixed source and binary URLs" if !releases.empty? && !archives.empty?
-    return classify_binary(text, urls, releases) unless releases.empty?
-    return classify_source(urls, archives) unless archives.empty?
+    text = text.b
+    return { "mode" => "source" } if Digest::SHA256.hexdigest(text) == SOURCE_FORMULA_SHA256
 
-    raise Error, "no youtrack-agent-cli release or source archive URL found"
+    match = matcher(template.b).match(text)
+    raise Error, "formula does not match the template" unless match
+
+    values = OUTPUT_KEYS.to_h { |key| [key, match[key]] }
+    raise Error, "commit time is not a valid UTC time: #{match['commit_time'].inspect}" unless valid_time?(match["commit_time"])
+
+    version = values["version"]
+    %w[arm64 amd64].each { |arch| check_url(values["#{arch}_url"], version, arch) }
+    { "mode" => "binary" }.merge(values)
   end
 
-  def classify_binary(text, urls, releases)
-    other = urls - releases
-    unknown = other.reject { |url| [BINARY_HOMEPAGE, LIVECHECK_URL].include?(url) }
-    raise Error, "unexpected URL in binary formula: #{unknown.first}" unless unknown.empty?
-    raise Error, "binary formula needs exactly one homepage URL" unless other.count(BINARY_HOMEPAGE) == 1
-    raise Error, "binary formula needs exactly one livecheck URL" unless other.count(LIVECHECK_URL) == 1
-    raise Error, "binary formula needs exactly two release URLs, found #{releases.length}" unless releases.length == 2
+  # Builds \A...\z from the template. Literal parts are escaped, the first use of
+  # a token is a named group and later uses must repeat it.
+  def matcher(template)
+    parts = template.split(TOKEN, -1)
+    used = parts.each_slice(2).filter_map { |_, token| token }
+    unknown = used.uniq - TOKENS
+    raise Error, "template uses unknown tokens: #{unknown.join(', ')}" unless unknown.empty?
 
-    parsed = releases.map { |url| RELEASE_URL.match(url) }
-    raise Error, "release URLs must be one arm64 and one amd64" unless parsed.map { |m| m[2] }.sort == %w[amd64 arm64]
-    raise Error, "release URLs have different versions" unless parsed.map { |m| m[1] }.uniq.length == 1
-    raise Error, "binary formula must not contain a resource block" if text.match?(/^\s*resource\s/)
-    raise Error, 'binary formula must not depend on "go"' if text.match?(/depends_on\s*\(?\s*"go"/)
+    missing = TOKENS - used
+    raise Error, "template does not use the tokens: #{missing.join(', ')}" unless missing.empty?
 
-    "binary"
-  end
+    seen = {}
+    source = parts.each_with_index.map do |part, index|
+      if index.even?
+        raise Error, "template holds a stray @@" if part.include?("@@")
 
-  def classify_source(urls, archives)
-    raise Error, "source formula needs exactly one archive URL, found #{archives.length}" unless archives.length == 1
-    unless ARCHIVE_SUFFIX.match?(archives.first.delete_prefix(ARCHIVE_PREFIX))
-      raise Error, "malformed source archive URL: #{archives.first}"
+        next Regexp.escape(part)
+      end
+
+      next Regexp.escape(FIXED.fetch(part)) if FIXED.key?(part)
+      next "\\k<#{part.downcase}>" if seen[part]
+
+      seen[part] = true
+      "(?<#{part.downcase}>#{PATTERNS.fetch(part)})"
+    end.join
+    begin
+      Regexp.new("\\A#{source}\\z")
+    rescue RegexpError => e
+      raise Error, "template does not compile to a matcher: #{e.message}"
     end
+  end
 
-    rest = urls - archives
-    unknown = rest.reject { |url| url == SOURCE_HOMEPAGE || GOPROXY_URL.match?(url) }
-    raise Error, "unexpected URL in source formula: #{unknown.first}" unless unknown.empty?
-    raise Error, "source formula needs exactly one homepage URL" unless rest.count(SOURCE_HOMEPAGE) == 1
+  def valid_time?(text)
+    Time.utc(text[0, 4].to_i, text[5, 2].to_i, text[8, 2].to_i, text[11, 2].to_i, text[14, 2].to_i, text[17, 2].to_i)
+        .strftime(TIME_FORMAT) == text
+  rescue ArgumentError
+    false
+  end
 
-    "source"
+  # The renderer's check_url: the release of this version and the archive name
+  # from config.json darwin_archives; only the tag's slash may be %2F.
+  def check_url(url, version, arch)
+    asset = "youtrack-agent-cli_#{version}_darwin_#{arch}.tar.gz"
+    tag = "#{TAG_PREFIX}#{version}"
+    allowed = [tag, tag.sub("/", "%2F")].map { |segment| "#{URL_PREFIX}#{segment}/#{asset}" }
+    return if allowed.include?(url)
+
+    raise Error, "#{arch} url must be #{allowed.join(' or ')}, got #{url.inspect}"
   end
 
   def main(argv, out: $stdout)
-    unless argv.length == 1
-      warn "usage: check-youtrack-formula.rb FORMULA_PATH"
+    unless argv.length == 2
+      warn "usage: check-youtrack-formula.rb FORMULA_PATH TEMPLATE_PATH"
       return 1
     end
-    out.puts "mode=#{classify(File.read(argv.first))}"
+    result = classify(File.binread(argv[0]), File.binread(argv[1]))
+    lines = result.map do |key, value|
+      raise Error, "unsafe output value for #{key}" if value.match?(/[\n\r=]/)
+
+      "#{key}=#{value}"
+    end
+    out.puts lines
     0
   rescue Error, SystemCallError => e
     warn "check-youtrack-formula: #{e.message}"
