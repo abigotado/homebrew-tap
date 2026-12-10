@@ -24,6 +24,15 @@ jobs:
           cask: false
       - name: Install Homebrew test dependencies
         run: brew install-bundler-gems --groups=style,audit,formula_test
+      - name: Test the youtrack-agent-cli formula classifier
+        if: inputs.formula == 'youtrack-agent-cli'
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        run: ruby .github/scripts/check-youtrack-formula_test.rb
+      - name: Classify youtrack-agent-cli formula
+        id: youtrack-mode
+        if: inputs.formula == 'youtrack-agent-cli'
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        run: ruby .github/scripts/check-youtrack-formula.rb "Formula/${FORMULA}.rb" >> "$GITHUB_OUTPUT"
       - name: Audit Formula
         working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
         env:
@@ -32,6 +41,14 @@ jobs:
           brew style "Formula/${FORMULA}.rb"
           brew audit --strict --new --online "abigotado/tap/${FORMULA}"
           brew lgtm --online
+      - name: Fetch both architectures
+        if: inputs.formula == 'youtrack-agent-cli'
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew fetch --formula --arch arm "abigotado/tap/${FORMULA}"
+          brew fetch --formula --arch intel "abigotado/tap/${FORMULA}"
       - name: Install from source
         working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
         env:
@@ -42,3 +59,43 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew test "abigotado/tap/${FORMULA}"
+      - name: Verify the Developer ID signature
+        if: inputs.formula == 'youtrack-agent-cli' && steps.youtrack-mode.outputs.mode == 'binary'
+        env:
+          IDENTIFIER: dev.abigotado.youtrack-agent-cli
+          TEAM: 5XCS9FFW5Z
+          CERT_SHA1: 7B35C31607418A25A53010E73CB997C119F0A853
+        run: |
+          set -euo pipefail
+          binary="$(brew --prefix)/opt/youtrack-agent-cli/bin/youtrack-agent-cli"
+          sha1="$(printf '%s' "$CERT_SHA1" | tr 'A-F' 'a-f')"
+          requirement="identifier \"${IDENTIFIER}\" and anchor apple generic and certificate leaf = H\"${sha1}\""
+
+          details="$(/usr/bin/codesign -dvv "$binary" 2>&1)"
+          printf '%s\n' "$details" | grep -Fx "Identifier=${IDENTIFIER}"
+          printf '%s\n' "$details" | grep -Fx "TeamIdentifier=${TEAM}"
+          printf '%s\n' "$details" | grep -E '^CodeDirectory .*flags=0x[0-9a-f]+\(([^)]*,)?runtime(,[^)]*)?\)' > /dev/null
+          printf '%s\n' "$details" | grep -E '^Timestamp=[^[:space:]]' > /dev/null
+
+          designated="$(/usr/bin/codesign -d -r- "$binary" 2>&1 | grep -Ev '^$|^Executable=' || true)"
+          if [ "$(printf '%s\n' "$designated" | wc -l | tr -d ' ')" != "1" ]; then
+            echo "expected exactly one designated requirement line" >&2
+            exit 1
+          fi
+          if [ "${#designated}" -le 41 ]; then
+            echo "designated requirement too short" >&2
+            exit 1
+          fi
+          normalized="${designated:0:${#designated}-41}$(printf '%s' "${designated:${#designated}-41}" | tr 'A-F' 'a-f')"
+          printf '%s\n' "$normalized" | grep -Fxq "designated => ${requirement}"
+
+          entitlements="$(/usr/bin/codesign -d --entitlements - --xml "$binary" 2>&1 | grep -v '^Executable=' || true)"
+          if printf '%s' "$entitlements" | grep -q '[^[:space:]]'; then
+            if printf '%s' "$entitlements" | grep -q '<key>' ||
+              ! printf '%s' "$entitlements" | grep -Eq '<dict(/>|></dict>)'; then
+              echo "unexpected entitlements" >&2
+              exit 1
+            fi
+          fi
+
+          /usr/bin/codesign --verify --strict -R="${requirement}" "$binary"
