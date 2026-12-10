@@ -47,10 +47,12 @@ jobs:
           # Homebrew resolves a formula name through sharded Formula/ subdirectories
           # (the longer path wins), HomebrewFormula/, Aliases/ and the rename and
           # migration maps, so any of them could install a file this step never reads.
-          tracked="$(git ls-files -- Formula HomebrewFormula Aliases formula_renames.json tap_migrations.json)"
-          extra="$(printf '%s\n' "$tracked" | /usr/bin/grep -Ev '^(Formula/[^/]+\.rb)?$' || true)"
+          # macOS checkouts are case-insensitive, so match those paths in any case and
+          # accept only lowercase top-level names.
+          tracked="$(git ls-files -- ':(icase)Formula' ':(icase)HomebrewFormula' ':(icase)Aliases' ':(icase)formula_renames.json' ':(icase)tap_migrations.json')"
+          extra="$(printf '%s\n' "$tracked" | /usr/bin/grep -Ev '^(Formula/[a-z0-9][a-z0-9@._+-]*\.rb)?$' || true)"
           if [ -n "$extra" ]; then
-            printf '::error::the tap may hold formulae only as top-level Formula/*.rb; refusing:\n%s\n' "$extra" >&2
+            printf '::error::the tap may hold formulae only as lowercase top-level Formula/*.rb; refusing:\n%s\n' "$extra" >&2
             exit 1
           fi
           git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
