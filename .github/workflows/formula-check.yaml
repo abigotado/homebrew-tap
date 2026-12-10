@@ -28,14 +28,22 @@ jobs:
         with:
           persist-credentials: false
       # The script, its test and the template come from the base commit, so a
-      # pull request cannot loosen the check that judges its own formula.
+      # pull request cannot loosen the check that judges its own formula. A pull
+      # request into any other branch fails, because its base is a branch the
+      # author controls and a later switch of the base to main reruns nothing.
       - name: Classify the youtrack-agent-cli formula
         id: youtrack
         if: inputs.formula == 'youtrack-agent-cli'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::the youtrack-agent-cli formula is checked only in pull requests into ${DEFAULT_BRANCH}" >&2
+            exit 1
+          fi
           git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
           script=.github/scripts/check-youtrack-formula
           template=.github/templates/youtrack-agent-cli.rb.tmpl
@@ -126,14 +134,12 @@ jobs:
           normalized="${designated:0:${#designated}-41}$(printf '%s' "${designated:${#designated}-41}" | /usr/bin/tr 'A-F' 'a-f')"
           printf '%s\n' "$normalized" | /usr/bin/grep -Fxq "designated => ${requirement}"
 
-          entitlements="$(/usr/bin/codesign -d --entitlements - --xml "$binary" 2>&1 | /usr/bin/grep -v '^Executable=' || true)"
-          if printf '%s' "$entitlements" | /usr/bin/grep -q '[^[:space:]]'; then
-            if printf '%s' "$entitlements" | /usr/bin/grep -q '<key>' ||
-              ! printf '%s' "$entitlements" | /usr/bin/grep -Eq '<dict(/>|></dict>)'; then
-              echo "unexpected entitlements" >&2
-              exit 1
-            fi
-          fi
+          empty_plist='<?xmlversion="1.0"encoding="UTF-8"?><!DOCTYPEplistPUBLIC"-//Apple//DTDPLIST1.0//EN""https://www.apple.com/DTDs/PropertyList-1.0.dtd"><plistversion="1.0"><dict/></plist>'
+          entitlements="$(/usr/bin/codesign -d --entitlements - "$binary" 2>/dev/null | /usr/bin/tr -d '[:space:]')"
+          case "$entitlements" in
+            "" | "[Dict]" | "$empty_plist") ;;
+            *) echo "unexpected entitlements" >&2; exit 1 ;;
+          esac
 
           /usr/bin/codesign --verify --strict -R="${requirement}" "$binary"
 
@@ -183,14 +189,12 @@ jobs:
             normalized="${designated:0:${#designated}-41}$(printf '%s' "${designated:${#designated}-41}" | /usr/bin/tr 'A-F' 'a-f')"
             printf '%s\n' "$normalized" | /usr/bin/grep -Fxq "designated => ${requirement}"
 
-            entitlements="$(/usr/bin/codesign -d --entitlements - --xml "$binary" 2>&1 | /usr/bin/grep -v '^Executable=' || true)"
-            if printf '%s' "$entitlements" | /usr/bin/grep -q '[^[:space:]]'; then
-              if printf '%s' "$entitlements" | /usr/bin/grep -q '<key>' ||
-                ! printf '%s' "$entitlements" | /usr/bin/grep -Eq '<dict(/>|></dict>)'; then
-                echo "unexpected entitlements" >&2
-                return 1
-              fi
-            fi
+            empty_plist='<?xmlversion="1.0"encoding="UTF-8"?><!DOCTYPEplistPUBLIC"-//Apple//DTDPLIST1.0//EN""https://www.apple.com/DTDs/PropertyList-1.0.dtd"><plistversion="1.0"><dict/></plist>'
+            entitlements="$(/usr/bin/codesign -d --entitlements - "$binary" 2>/dev/null | /usr/bin/tr -d '[:space:]')"
+            case "$entitlements" in
+              "" | "[Dict]" | "$empty_plist") ;;
+              *) echo "unexpected entitlements" >&2; return 1 ;;
+            esac
 
             /usr/bin/codesign --verify --strict -R="${requirement}" "$binary"
           }
