@@ -44,6 +44,15 @@ jobs:
             echo "::error::the youtrack-agent-cli formula is checked only in pull requests into ${DEFAULT_BRANCH}" >&2
             exit 1
           fi
+          # Homebrew resolves a formula name through sharded Formula/ subdirectories
+          # (the longer path wins), HomebrewFormula/, Aliases/ and the rename and
+          # migration maps, so any of them could install a file this step never reads.
+          tracked="$(git ls-files -- Formula HomebrewFormula Aliases formula_renames.json tap_migrations.json)"
+          extra="$(printf '%s\n' "$tracked" | /usr/bin/grep -Ev '^(Formula/[^/]+\.rb)?$' || true)"
+          if [ -n "$extra" ]; then
+            printf '::error::the tap may hold formulae only as top-level Formula/*.rb; refusing:\n%s\n' "$extra" >&2
+            exit 1
+          fi
           git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
           script=.github/scripts/check-youtrack-formula
           template=.github/templates/youtrack-agent-cli.rb.tmpl
