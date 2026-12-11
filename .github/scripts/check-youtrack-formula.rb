@@ -1,11 +1,20 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Classifies Formula/youtrack-agent-cli.rb and fails closed on anything else.
+# Judges a pull request that touches the youtrack-agent-cli formula, default deny.
 #
+# gate: the diff against the base commit must be exactly one of two shapes. Any
+#   other diff is a manual change and fails, whatever it contains.
+#   generated: one modification of Formula/youtrack-agent-cli.rb.
+#   unrelated: modifications of other formulae that already exist in the base tree.
+#   Paths are compared byte for byte, never by shape. An added, renamed or retyped
+#   path is never a modification, so Homebrew's resolver routes and APFS name
+#   folding need no modelling here.
+#
+# classify then judges the content of Formula/youtrack-agent-cli.rb.
 # source: the pinned, temporary exemption for the current source-build formula.
 #   The text must hash to SOURCE_FORMULA_SHA256. The PR that switches the formula
-#   to the signed binary removes this branch.
+#   to the signed binary removes this branch. A generated PR may not use it.
 # binary: the formula must match the template exactly, byte for byte, with only
 #   the template's @@TOKEN@@ values varying and each constrained to the pattern
 #   its renderer (agent-clis .github/scripts/render-tap-formula.rb) validates.
@@ -17,6 +26,7 @@
 # The printed values are regex-constrained, so they are safe to append to
 # GITHUB_OUTPUT.
 require "digest"
+require "set"
 
 module YoutrackFormula
   class Error < StandardError; end
@@ -56,13 +66,78 @@ module YoutrackFormula
     "ARM64_URL" => 'https://github\.com/abigotado/agent-clis/releases/download/[A-Za-z0-9._~%/-]+',
   }.freeze
 
+  YOUTRACK_PATH = "Formula/youtrack-agent-cli.rb".b.freeze
+  REGULAR_MODE = "100644"
+  RAW_RECORD = /\G:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMTUX])\x00([^\x00]+)\x00/n.freeze
+  TREE_RECORD = /\G([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t([^\x00]+)\x00/n.freeze
+  FORMULA_PATH = %r{\AFormula/[^/]+\.rb\z}n.freeze
+  LISTED_RECORDS = 20
+
   module_function
 
-  def classify(text, template)
+  # Strict parser of `git diff --raw -z --no-renames --no-abbrev` output.
+  def parse_raw_diff(bytes)
+    raise Error, "raw diff must be a string" unless bytes.is_a?(String)
+
+    bytes = bytes.b
+    records = []
+    pos = 0
+    while pos < bytes.bytesize
+      match = RAW_RECORD.match(bytes, pos)
+      raise Error, "unparseable raw diff at byte #{pos}" unless match && match.begin(0) == pos
+
+      records << {
+        old_mode: match[1], new_mode: match[2], old_sha: match[3], new_sha: match[4],
+        status: match[5], path: match[6]
+      }
+      pos = match.end(0)
+    end
+    records
+  end
+
+  # Strict parser of `git ls-tree -z BASE Formula/` output; returns the paths of
+  # the regular depth-1 Formula/*.rb files.
+  def parse_base_formulae(bytes)
+    raise Error, "tree listing must be a string" unless bytes.is_a?(String)
+
+    bytes = bytes.b
+    paths = Set.new
+    pos = 0
+    while pos < bytes.bytesize
+      match = TREE_RECORD.match(bytes, pos)
+      raise Error, "unparseable tree listing at byte #{pos}" unless match && match.begin(0) == pos
+
+      mode, type, _sha, path = match.captures
+      paths << path if mode == REGULAR_MODE && type == "blob" && FORMULA_PATH.match?(path)
+      pos = match.end(0)
+    end
+    paths
+  end
+
+  # Returns "generated" or "unrelated"; anything else is a manual change.
+  def gate(records, base_formulae)
+    base = Set.new(base_formulae.map(&:b))
+    modified = records.all? do |r|
+      r[:status] == "M" && r[:old_mode] == REGULAR_MODE && r[:new_mode] == REGULAR_MODE
+    end
+    paths = records.map { |r| r[:path].b }
+    return "generated" if modified && paths == [YOUTRACK_PATH]
+    return "unrelated" if modified && !paths.empty? && paths.none?(YOUTRACK_PATH) && paths.all? { |path| base.include?(path) }
+
+    listed = records.first(LISTED_RECORDS).map { |r| "#{r[:status]} #{r[:old_mode]}>#{r[:new_mode]} #{r[:path].b.inspect}" }
+    listed << "... #{records.length - LISTED_RECORDS} more" if records.length > LISTED_RECORDS
+    raise Error, "manual change: the operator reviews this PR by hand; diff: #{listed.empty? ? 'empty' : listed.join('; ')}"
+  end
+
+  def classify(text, template, allow_source: true)
     raise Error, "formula must be a string" unless text.is_a?(String) && template.is_a?(String)
 
     text = text.b
-    return { "mode" => "source" } if Digest::SHA256.hexdigest(text) == SOURCE_FORMULA_SHA256
+    if Digest::SHA256.hexdigest(text) == SOURCE_FORMULA_SHA256
+      raise Error, "a generated change must be the binary formula, not the pinned source formula" unless allow_source
+
+      return { "mode" => "source" }
+    end
 
     match = matcher(template.b).match(text)
     raise Error, "formula does not match the template" unless match
@@ -126,11 +201,21 @@ module YoutrackFormula
   end
 
   def main(argv, out: $stdout)
-    unless argv.length == 2
-      warn "usage: check-youtrack-formula.rb FORMULA_PATH TEMPLATE_PATH"
-      return 1
-    end
-    result = classify(File.binread(argv[0]), File.binread(argv[1]))
+    result =
+      case argv.first
+      when "pr"
+        return usage unless argv.length == 5
+
+        records = parse_raw_diff(File.binread(argv[1]))
+        cls = gate(records, parse_base_formulae(File.binread(argv[2])))
+        { "class" => cls }.merge(classify(File.binread(argv[3]), File.binread(argv[4]), allow_source: cls == "unrelated"))
+      when "push"
+        return usage unless argv.length == 3
+
+        { "class" => "push" }.merge(classify(File.binread(argv[1]), File.binread(argv[2]), allow_source: true))
+      else
+        return usage
+      end
     lines = result.map do |key, value|
       raise Error, "unsafe output value for #{key}" if value.match?(/[\n\r=]/)
 
@@ -140,6 +225,12 @@ module YoutrackFormula
     0
   rescue Error, SystemCallError => e
     warn "check-youtrack-formula: #{e.message}"
+    1
+  end
+
+  def usage
+    warn "usage: check-youtrack-formula.rb pr DIFF_FILE LSTREE_FILE FORMULA_FILE TEMPLATE_FILE\n" \
+         "       check-youtrack-formula.rb push FORMULA_FILE TEMPLATE_FILE"
     1
   end
 end

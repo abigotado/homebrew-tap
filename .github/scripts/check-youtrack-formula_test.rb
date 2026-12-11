@@ -544,22 +544,218 @@ RUBY
     assert_refused(differing, "formula does not match the template", template)
   end
 
-  # --- main ---
+  # --- raw diff and tree fixtures ---
 
-  def test_main_prints_source_mode_for_the_fixture
+  ZERO_SHA = ("0" * 40).freeze
+  FORMULA_YOUTRACK = "Formula/youtrack-agent-cli.rb"
+  OTHER_FORMULAE = %w[
+    Formula/confluence-cli.rb Formula/jira-agent-cli.rb Formula/redmine-agent-cli.rb
+    Formula/slack-agent-cli.rb Formula/trello-cli.rb
+  ].freeze
+  SIX_FORMULAE = ([FORMULA_YOUTRACK] + OTHER_FORMULAE).freeze
+
+  # Bytes exactly as `git diff --raw -z --no-renames --no-abbrev` writes one record.
+  def raw_record(status, path, old_mode: "100644", new_mode: "100644", old_sha: "a" * 40, new_sha: "b" * 40)
+    ":#{old_mode} #{new_mode} #{old_sha} #{new_sha} #{status}\0".b << path.b << "\0".b
+  end
+
+  def modified(path, **overrides)
+    raw_record("M", path, **overrides)
+  end
+
+  def added(path)
+    raw_record("A", path, old_mode: "000000", old_sha: ZERO_SHA)
+  end
+
+  # Real `git ls-tree -z` bytes.
+  def tree_record(path, mode: "100644", type: "blob", sha: "c" * 40)
+    "#{mode} #{type} #{sha}\t".b << path.b << "\0".b
+  end
+
+  def tree(paths)
+    paths.map { |path| tree_record(path) }.join.b
+  end
+
+  def records(*raw)
+    YoutrackFormula.parse_raw_diff(raw.join.b)
+  end
+
+  def base
+    YoutrackFormula.parse_base_formulae(tree(SIX_FORMULAE))
+  end
+
+  # --- parse_raw_diff ---
+
+  def test_parse_raw_diff_reads_valid_records
+    one = modified(FORMULA_YOUTRACK)
+    expected_one = { old_mode: "100644", new_mode: "100644", old_sha: "a" * 40, new_sha: "b" * 40, status: "M", path: FORMULA_YOUTRACK.b }
+    assert_equal [expected_one], YoutrackFormula.parse_raw_diff(one)
+
+    many = YoutrackFormula.parse_raw_diff(one + added("README.md") + raw_record("D", "x", new_mode: "000000", new_sha: ZERO_SHA))
+    assert_equal %w[M A D], many.map { |r| r[:status] }
+    assert_equal ["Formula/youtrack-agent-cli.rb", "README.md", "x"], many.map { |r| r[:path] }
+    assert_equal %w[000000 100644], [many[1][:old_mode], many[1][:new_mode]]
+  end
+
+  def test_parse_raw_diff_of_empty_input_is_an_empty_list
+    assert_equal [], YoutrackFormula.parse_raw_diff("")
+  end
+
+  def test_parse_raw_diff_keeps_unusual_path_bytes_exact
+    {
+      "newline in path" => "Formula/a\nb.rb",
+      "space in path" => "Formula/a b.rb",
+      "non-ASCII bytes stay binary" => "Alia\xC5\xBFes/x",
+    }.each do |name, path|
+      parsed = YoutrackFormula.parse_raw_diff(added(path))
+      assert_equal 1, parsed.length, name
+      assert_equal path.b, parsed.first[:path], name
+      assert_equal Encoding::ASCII_8BIT, parsed.first[:path].encoding, name
+    end
+  end
+
+  def test_parse_raw_diff_refuses_anything_but_the_strict_grammar
+    valid = modified(FORMULA_YOUTRACK)
+    {
+      "trailing byte" => valid + "x",
+      "missing final NUL" => valid.chop,
+      "missing path NUL" => ":100644 100644 #{'a' * 40} #{'b' * 40} M#{FORMULA_YOUTRACK}\0",
+      "rename score" => raw_record("R100", FORMULA_YOUTRACK),
+      "modify score" => raw_record("M050", FORMULA_YOUTRACK),
+      "unknown status" => raw_record("Z", FORMULA_YOUTRACK),
+      "uppercase hex" => modified(FORMULA_YOUTRACK, old_sha: "A" * 40),
+      "39 char sha" => modified(FORMULA_YOUTRACK, new_sha: "b" * 39),
+      "5 digit mode" => modified(FORMULA_YOUTRACK, old_mode: "10064"),
+      "empty path" => modified(""),
+      "junk" => "not a diff",
+      "second record broken" => valid + "junk",
+    }.each do |name, bytes|
+      error = assert_raises(YoutrackFormula::Error, name) { YoutrackFormula.parse_raw_diff(bytes) }
+      assert_includes error.message, "raw diff", name
+    end
+  end
+
+  def test_parse_raw_diff_refuses_a_non_string
+    assert_raises(YoutrackFormula::Error) { YoutrackFormula.parse_raw_diff(nil) }
+  end
+
+  # --- parse_base_formulae ---
+
+  def test_parse_base_formulae_keeps_the_regular_formula_files
+    assert_equal SIX_FORMULAE.map(&:b).to_set, YoutrackFormula.parse_base_formulae(tree(SIX_FORMULAE))
+  end
+
+  def test_parse_base_formulae_drops_everything_but_regular_depth_one_rb_blobs
+    listing = [
+      tree_record("Formula/keep.rb"),
+      tree_record("Formula/exec.rb", mode: "100755"),
+      tree_record("Formula/link.rb", mode: "120000"),
+      tree_record("Formula/dir.rb", mode: "040000", type: "tree"),
+      tree_record("Formula/sub.rb", mode: "160000", type: "commit"),
+      tree_record("Formula/x.txt"),
+      tree_record("Formula/y/x.rb"),
+    ].join
+    assert_equal Set["Formula/keep.rb".b], YoutrackFormula.parse_base_formulae(listing)
+  end
+
+  def test_parse_base_formulae_refuses_malformed_listings
+    valid = tree_record("Formula/a.rb")
+    {
+      "space instead of TAB" => "100644 blob #{'c' * 40} Formula/a.rb\0",
+      "missing NUL" => valid.chop,
+      "junk" => "junk",
+      "trailing byte" => valid + "x",
+      "uppercase hex" => tree_record("Formula/a.rb", sha: "C" * 40),
+    }.each do |name, bytes|
+      error = assert_raises(YoutrackFormula::Error, name) { YoutrackFormula.parse_base_formulae(bytes) }
+      assert_includes error.message, "tree listing", name
+    end
+  end
+
+  # --- gate ---
+
+  def test_gate_classifies_one_modification_of_the_youtrack_formula_as_generated
+    assert_equal "generated", YoutrackFormula.gate(records(modified(FORMULA_YOUTRACK)), base)
+  end
+
+  def test_gate_classifies_modifications_of_existing_other_formulae_as_unrelated
+    one = records(modified("Formula/slack-agent-cli.rb"))
+    assert_equal "unrelated", YoutrackFormula.gate(one, base)
+
+    five = records(*OTHER_FORMULAE.map { |path| modified(path) })
+    assert_equal 5, five.length
+    assert_equal "unrelated", YoutrackFormula.gate(five, base)
+  end
+
+  def test_gate_refuses_every_manual_change
+    {
+      "add of a sharded youtrack formula" => [added("Formula/y/youtrack-agent-cli.rb")],
+      "add of a capitalised youtrack formula" => [added("Formula/Youtrack-agent-cli.rb")],
+      "add under a lowercase formula dir" => [added("formula/y/youtrack-agent-cli.rb")],
+      "add of a long-s alias" => [added("Aliaſes/youtrack-agent-cli")],
+      "add of a long-s tap migration map" => [added("tap_migrationſ.json")],
+      "add of a long-s formula rename map" => [added("formula_renameſ.json")],
+      "modification of a path not in the base" => [modified("Formula/new.rb")],
+      "modification of README" => [modified("README.md")],
+      "mode change of the youtrack formula" => [modified(FORMULA_YOUTRACK, new_mode: "100755")],
+      "type change to a symlink" => [raw_record("T", FORMULA_YOUTRACK, new_mode: "120000")],
+      "deletion of the youtrack formula" => [raw_record("D", FORMULA_YOUTRACK, new_mode: "000000", new_sha: ZERO_SHA)],
+      "youtrack plus another formula" => [modified(FORMULA_YOUTRACK), modified("Formula/slack-agent-cli.rb")],
+      "empty diff" => [],
+      "A status with regular modes (status checked on its own)" => [raw_record("A", FORMULA_YOUTRACK)],
+      "T status with regular modes (status checked on its own)" => [raw_record("T", "Formula/slack-agent-cli.rb")],
+      "case variant of a base path" => [modified("Formula/Jira-agent-cli.rb")],
+      "unrelated formula with a mode change" => [modified("Formula/slack-agent-cli.rb", new_mode: "100755")],
+      "unrelated plus an unlisted path" => [modified("Formula/slack-agent-cli.rb"), modified("Formula/new.rb")],
+    }.each do |name, raw|
+      error = assert_raises(YoutrackFormula::Error, name) { YoutrackFormula.gate(records(*raw), base) }
+      assert_match(/\Amanual change:/, error.message, name)
+    end
+  end
+
+  def test_gate_refuses_a_case_variant_even_though_the_lowercase_path_is_in_the_base
+    assert_includes base, "Formula/jira-agent-cli.rb".b
+    refute_includes base, "Formula/Jira-agent-cli.rb".b
+    error = assert_raises(YoutrackFormula::Error) { YoutrackFormula.gate(records(modified("Formula/Jira-agent-cli.rb")), base) }
+    assert_match(/\Amanual change:/, error.message)
+  end
+
+  def test_gate_lists_at_most_twenty_records_in_the_refusal
+    many = records(*Array.new(25) { |i| added("extra#{i}.txt") })
+    error = assert_raises(YoutrackFormula::Error) { YoutrackFormula.gate(many, base) }
+    assert_includes error.message, "extra19.txt"
+    refute_includes error.message, "extra20.txt"
+    assert_includes error.message, "... 5 more"
+  end
+
+  # --- classify allow_source ---
+
+  def test_classify_without_allow_source_refuses_the_source_fixture
+    error = assert_raises(YoutrackFormula::Error) { YoutrackFormula.classify(SOURCE_FIXTURE, TEMPLATE, allow_source: false) }
+    assert_includes error.message, "must be the binary formula"
+  end
+
+  def test_classify_without_allow_source_still_accepts_the_rendered_binary
+    assert_equal "binary", YoutrackFormula.classify(render, TEMPLATE, allow_source: false).fetch("mode")
+  end
+
+  # --- main: push ---
+
+  def test_main_push_prints_class_then_source_mode_for_the_fixture
     with_files(SOURCE_FIXTURE) do |formula, template|
-      status, out, err = run_main([formula, template])
+      status, out, err = run_main(["push", formula, template])
       assert_equal 0, status
-      assert_equal "mode=source\n", out
+      assert_equal "class=push\nmode=source\n", out
       assert_equal "", err
     end
   end
 
-  def test_main_prints_binary_values_for_a_rendered_formula
+  def test_main_push_prints_binary_values_for_a_rendered_formula
     with_files(render) do |formula, template|
-      status, out, err = run_main([formula, template])
+      status, out, err = run_main(["push", formula, template])
       assert_equal 0, status
       assert_equal <<~OUT, out
+        class=push
         mode=binary
         version=0.13.0
         arm64_url=#{url('0.13.0', 'arm64')}
@@ -571,58 +767,150 @@ RUBY
     end
   end
 
-  def test_main_returns_one_for_a_refused_formula
+  def test_main_push_returns_one_for_a_refused_formula
     with_files(render(team: "AAAAAAAAAA")) do |formula, template|
-      status, out, err = run_main([formula, template])
+      status, out, err = run_main(["push", formula, template])
       assert_equal 1, status
       assert_equal "", out
       assert_includes err, "check-youtrack-formula: formula does not match the template"
     end
   end
 
-  def test_main_returns_one_for_a_changed_source_fixture
+  def test_main_push_returns_one_for_a_changed_source_fixture
     with_files("#{SOURCE_FIXTURE}# changed\n") do |formula, template|
-      status, out, err = run_main([formula, template])
+      status, out, err = run_main(["push", formula, template])
       assert_equal 1, status
       assert_equal "", out
       assert_includes err, "formula does not match the template"
     end
   end
 
-  def test_main_returns_one_for_a_missing_formula
+  def test_main_push_returns_one_for_a_missing_formula
     with_files(render) do |_, template, dir|
-      status, out, err = run_main([File.join(dir, "missing.rb"), template])
+      status, out, err = run_main(["push", File.join(dir, "missing.rb"), template])
       assert_equal 1, status
       assert_equal "", out
       assert_includes err, "check-youtrack-formula: No such file or directory"
     end
   end
 
-  def test_main_returns_one_for_a_missing_template
+  def test_main_push_returns_one_for_a_missing_template
     with_files(render) do |formula, _, dir|
-      status, out, err = run_main([formula, File.join(dir, "missing.tmpl")])
+      status, out, err = run_main(["push", formula, File.join(dir, "missing.tmpl")])
       assert_equal 1, status
       assert_equal "", out
       assert_includes err, "check-youtrack-formula: No such file or directory"
     end
   end
 
-  def test_main_returns_one_for_an_invalid_template
+  def test_main_push_returns_one_for_an_invalid_template
     with_files(render, "no tokens here\n") do |formula, template|
-      status, out, err = run_main([formula, template])
+      status, out, err = run_main(["push", formula, template])
       assert_equal 1, status
       assert_equal "", out
       assert_includes err, "template does not use the tokens"
     end
   end
 
-  def test_main_returns_one_for_a_wrong_argument_count
+  # --- main: pr ---
+
+  def pr_argv(formula, template, dir, diff:, listing: tree(SIX_FORMULAE))
+    diff_path = File.join(dir, "diff.raw")
+    tree_path = File.join(dir, "lstree.raw")
+    File.binwrite(diff_path, diff)
+    File.binwrite(tree_path, listing)
+    ["pr", diff_path, tree_path, formula, template]
+  end
+
+  def test_main_pr_prints_the_generated_class_and_binary_values
+    with_files(render) do |formula, template, dir|
+      status, out, err = run_main(pr_argv(formula, template, dir, diff: modified(FORMULA_YOUTRACK)))
+      assert_equal 0, status
+      assert_equal <<~OUT, out
+        class=generated
+        mode=binary
+        version=0.13.0
+        arm64_url=#{url('0.13.0', 'arm64')}
+        arm64_sha256=#{'a' * 64}
+        amd64_url=#{url('0.13.0', 'amd64')}
+        amd64_sha256=#{'b' * 64}
+      OUT
+      assert_equal "", err
+    end
+  end
+
+  def test_main_pr_prints_the_unrelated_class_with_source_mode
+    with_files(SOURCE_FIXTURE) do |formula, template, dir|
+      status, out, err = run_main(pr_argv(formula, template, dir, diff: modified("Formula/slack-agent-cli.rb")))
+      assert_equal 0, status
+      assert_equal "class=unrelated\nmode=source\n", out
+      assert_equal "", err
+    end
+  end
+
+  def test_main_pr_returns_one_for_a_manual_diff
+    with_files(render) do |formula, template, dir|
+      status, out, err = run_main(pr_argv(formula, template, dir, diff: added("Formula/y/youtrack-agent-cli.rb")))
+      assert_equal 1, status
+      assert_equal "", out
+      assert_includes err, "check-youtrack-formula: manual change:"
+    end
+  end
+
+  def test_main_pr_refuses_the_source_formula_in_a_generated_diff
+    with_files(SOURCE_FIXTURE) do |formula, template, dir|
+      status, out, err = run_main(pr_argv(formula, template, dir, diff: modified(FORMULA_YOUTRACK)))
+      assert_equal 1, status
+      assert_equal "", out
+      assert_includes err, "must be the binary formula"
+    end
+  end
+
+  def test_main_pr_returns_one_for_an_unparseable_diff_or_listing
+    with_files(render) do |formula, template, dir|
+      status, out, err = run_main(pr_argv(formula, template, dir, diff: "junk"))
+      assert_equal 1, status
+      assert_equal "", out
+      assert_includes err, "unparseable raw diff"
+
+      status, out, err = run_main(pr_argv(formula, template, dir, diff: modified(FORMULA_YOUTRACK), listing: "junk"))
+      assert_equal 1, status
+      assert_equal "", out
+      assert_includes err, "unparseable tree listing"
+    end
+  end
+
+  def test_main_pr_returns_one_for_a_missing_diff_file
+    with_files(render) do |formula, template, dir|
+      argv = pr_argv(formula, template, dir, diff: "")
+      argv[1] = File.join(dir, "missing.raw")
+      status, out, err = run_main(argv)
+      assert_equal 1, status
+      assert_equal "", out
+      assert_includes err, "check-youtrack-formula: No such file or directory"
+    end
+  end
+
+  # --- main: usage ---
+
+  def test_main_returns_one_with_usage_for_wrong_argument_counts_and_unknown_subcommands
     with_files(render) do |formula, template|
-      [[], [formula], [formula, template, template]].each do |argv|
+      [
+        [],
+        ["push"],
+        ["push", formula],
+        ["push", formula, template, template],
+        ["pr"],
+        ["pr", formula, template, formula],
+        ["pr", formula, template, formula, template, template],
+        [formula, template],
+        ["bogus", formula, template],
+      ].each do |argv|
         status, out, err = run_main(argv)
-        assert_equal 1, status, "argc=#{argv.length}"
-        assert_equal "", out
-        assert_includes err, "usage: check-youtrack-formula.rb FORMULA_PATH TEMPLATE_PATH"
+        assert_equal 1, status, argv.inspect
+        assert_equal "", out, argv.inspect
+        assert_includes err, "usage: check-youtrack-formula.rb pr DIFF_FILE LSTREE_FILE FORMULA_FILE TEMPLATE_FILE", argv.inspect
+        assert_includes err, "check-youtrack-formula.rb push FORMULA_FILE TEMPLATE_FILE", argv.inspect
       end
     end
   end

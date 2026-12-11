@@ -16,6 +16,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      class: ${{ steps.youtrack.outputs.class }}
       mode: ${{ steps.youtrack.outputs.mode }}
       version: ${{ steps.youtrack.outputs.version }}
       arm64_url: ${{ steps.youtrack.outputs.arm64_url }}
@@ -27,48 +28,113 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # The script, its test and the template come from the base commit, so a
-      # pull request cannot loosen the check that judges its own formula. A pull
-      # request into any other branch fails, because its base is a branch the
-      # author controls and a later switch of the base to main reruns nothing.
+      # Default deny. TAP_TOKEN can merge any green pull request, so this check is
+      # the only gate. A pull request into main passes only when its diff against
+      # the base is one modification of Formula/youtrack-agent-cli.rb (generated)
+      # or modifications of other formulae already in the base tree (unrelated);
+      # every other diff fails as a manual change. Paths are compared byte-exact, so
+      # Homebrew's resolver routes and APFS name folding need no modelling. The
+      # script, its test and the template come from the base commit, so a pull
+      # request cannot loosen the check that judges it. A pull request into any
+      # other branch fails, because its base is a branch the author controls and a
+      # later switch of the base to main reruns nothing.
       - name: Classify the youtrack-agent-cli formula
         id: youtrack
         if: inputs.formula == 'youtrack-agent-cli'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_REF: ${{ github.base_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
-            echo "::error::the youtrack-agent-cli formula is checked only in pull requests into ${DEFAULT_BRANCH}" >&2
-            exit 1
-          fi
-          # Homebrew resolves a formula name through sharded Formula/ subdirectories
-          # (the longer path wins), HomebrewFormula/, Aliases/ and the rename and
-          # migration maps, so any of them could install a file this step never reads.
-          # macOS checkouts are case-insensitive, so match those paths in any case and
-          # accept only lowercase top-level names.
-          tracked="$(git ls-files -- ':(icase)Formula' ':(icase)HomebrewFormula' ':(icase)Aliases' ':(icase)formula_renames.json' ':(icase)tap_migrations.json')"
-          extra="$(printf '%s\n' "$tracked" | /usr/bin/grep -Ev '^(Formula/[a-z0-9][a-z0-9@._+-]*\.rb)?$' || true)"
-          if [ -n "$extra" ]; then
-            printf '::error::the tap may hold formulae only as lowercase top-level Formula/*.rb; refusing:\n%s\n' "$extra" >&2
-            exit 1
-          fi
-          git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
           script=.github/scripts/check-youtrack-formula
           template=.github/templates/youtrack-agent-cli.rb.tmpl
-          if git cat-file -e "$BASE_SHA:$script.rb"; then
-            git show "$BASE_SHA:$script.rb" > "$RUNNER_TEMP/check-youtrack-formula.rb"
-            git show "$BASE_SHA:${script}_test.rb" > "$RUNNER_TEMP/check-youtrack-formula_test.rb"
-            git show "$BASE_SHA:$template" > "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl"
-          else
-            echo "::warning::base commit has no classifier; using the checkout copy (only the PR that adds it)"
-            cp "$script.rb" "${script}_test.rb" "$RUNNER_TEMP/"
-            cp "$template" "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl"
-          fi
-          ruby "$RUNNER_TEMP/check-youtrack-formula_test.rb"
-          ruby "$RUNNER_TEMP/check-youtrack-formula.rb" Formula/youtrack-agent-cli.rb "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl" > "$RUNNER_TEMP/classify-output"
+          formula_path=Formula/youtrack-agent-cli.rb
+          reported=
+          fail() {
+            reported=1
+            echo "::error::$1" >&2
+            printf '### youtrack-agent-cli formula check failed\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          trap 'status=$?; if [ "$status" -ne 0 ] && [ -z "$reported" ]; then printf "### youtrack-agent-cli formula check failed\n\nexit status %s; see the step log\n" "$status" >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
+          # The script's stderr carries the reason, including the manual change
+          # message; show it in the log and in the step summary.
+          ruby_failed() {
+            cat "$RUNNER_TEMP/classify-error" >&2
+            reported=1
+            {
+              printf '### youtrack-agent-cli formula check failed\n\n```\n'
+              cat "$RUNNER_TEMP/classify-error"
+              printf '```\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
+                fail "the youtrack-agent-cli formula is checked only in pull requests into ${DEFAULT_BRANCH}"
+              fi
+              if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+                fail "the pull request base and head are not full commit ids"
+              fi
+              HEAD_SHA="$(git rev-parse HEAD)"
+              if [ "$HEAD_SHA" != "$GITHUB_SHA" ]; then
+                fail "the checked-out commit is not the commit this run was started for"
+              fi
+              git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
+              # The checked-out merge commit must join exactly this base and this head.
+              commit="$(git cat-file -p HEAD)"
+              header="$(sed '/^$/q' <<< "$commit")"
+              parents="$(grep '^parent ' <<< "$header" || true)"
+              if [ "$parents" != "$(printf 'parent %s\nparent %s' "$BASE_SHA" "$PR_HEAD_SHA")" ]; then
+                fail "the checked-out commit is not the merge of the pull request head into its base"
+              fi
+              if git cat-file -e "$BASE_SHA:$script.rb" 2> /dev/null; then
+                git show "$BASE_SHA:$script.rb" > "$RUNNER_TEMP/check-youtrack-formula.rb"
+                git show "$BASE_SHA:${script}_test.rb" > "$RUNNER_TEMP/check-youtrack-formula_test.rb"
+                git show "$BASE_SHA:$template" > "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl"
+                ruby "$RUNNER_TEMP/check-youtrack-formula_test.rb"
+                git -c core.quotepath=off diff --raw -z --no-renames --no-relative --no-abbrev --no-ext-diff --no-textconv "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/diff"
+                git ls-tree -z "$BASE_SHA" Formula/ > "$RUNNER_TEMP/base-formulae"
+                # A deleted file reads as empty here; the gate refuses the deletion first.
+                git cat-file blob "$HEAD_SHA:$formula_path" > "$RUNNER_TEMP/formula" || : > "$RUNNER_TEMP/formula"
+                ruby "$RUNNER_TEMP"/check-youtrack-formula.rb pr "$RUNNER_TEMP/diff" "$RUNNER_TEMP/base-formulae" "$RUNNER_TEMP/formula" "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl" > "$RUNNER_TEMP/classify-output" 2> "$RUNNER_TEMP/classify-error" || ruby_failed
+              else
+                # Only the pull request that adds the gate has a base without it. The
+                # literal below is the gate's own invocation, so a base workflow that
+                # contains it already has the gate and must not take this branch.
+                base_workflow="$(git show "$BASE_SHA:.github/workflows/formula-check.yaml")"
+                if grep -qF -- 'check-youtrack-formula.rb pr' <<< "$base_workflow"; then
+                  fail "the base has the gate workflow but not its script; refusing the bootstrap"
+                fi
+                echo "::warning::base commit has no classifier; using the checkout copy (only the PR that adds it)"
+                cp "$script.rb" "${script}_test.rb" "$RUNNER_TEMP/"
+                cp "$template" "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl"
+                ruby "$RUNNER_TEMP/check-youtrack-formula_test.rb"
+                git cat-file blob "$HEAD_SHA:$formula_path" > "$RUNNER_TEMP/formula"
+                ruby "$RUNNER_TEMP/check-youtrack-formula.rb" push "$RUNNER_TEMP/formula" "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl" > "$RUNNER_TEMP/classify-output" 2> "$RUNNER_TEMP/classify-error" || ruby_failed
+              fi
+              ;;
+            push)
+              # The tree is trusted main: every merged tree passed the gate above, so
+              # only the content is classified, to drive the signature job.
+              if [ "$GITHUB_REF" != refs/heads/main ]; then
+                fail "the youtrack-agent-cli formula is checked only on pushes to main"
+              fi
+              HEAD_SHA="$(git rev-parse HEAD)"
+              if [ "$HEAD_SHA" != "$GITHUB_SHA" ]; then
+                fail "the checked-out commit is not the commit this run was started for"
+              fi
+              ruby "${script}_test.rb"
+              git cat-file blob "$HEAD_SHA:$formula_path" > "$RUNNER_TEMP/formula"
+              ruby "$script.rb" push "$RUNNER_TEMP/formula" "$template" > "$RUNNER_TEMP/classify-output" 2> "$RUNNER_TEMP/classify-error" || ruby_failed
+              ;;
+            *)
+              fail "the youtrack-agent-cli formula is not checked on the ${GITHUB_EVENT_NAME} event"
+              ;;
+          esac
           cat "$RUNNER_TEMP/classify-output" >> "$GITHUB_OUTPUT"
 
   formula:
