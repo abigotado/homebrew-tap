@@ -26,8 +26,8 @@
 # The printed values are regex-constrained, so they are safe to append to
 # GITHUB_OUTPUT.
 require "digest"
-require "set"
 
+# Gates youtrack-agent-cli formula pull requests and classifies the formula.
 module YoutrackFormula
   class Error < StandardError; end
 
@@ -38,7 +38,7 @@ module YoutrackFormula
   URL_PREFIX = "https://github.com/abigotado/agent-clis/releases/download/"
   TAG_PREFIX = "youtrack-agent-cli/v"
   TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-  TOKEN = /@@([A-Z0-9_]+)@@/.freeze
+  TOKEN = /@@([A-Z0-9_]+)@@/
   OUTPUT_KEYS = %w[version arm64_url arm64_sha256 amd64_url amd64_sha256].freeze
 
   # The tokens the renderer knows; a template must use exactly these.
@@ -51,26 +51,26 @@ module YoutrackFormula
   # as the renderer downcases it).
   FIXED = {
     "IDENTIFIER" => "dev.abigotado.youtrack-agent-cli",
-    "TEAM" => "5XCS9FFW5Z",
-    "CERT_SHA1" => "7b35c31607418a25a53010e73cb997c119f0a853",
+    "TEAM"       => "5XCS9FFW5Z",
+    "CERT_SHA1"  => "7b35c31607418a25a53010e73cb997c119f0a853",
   }.freeze
 
   # The same patterns as the renderer, unanchored; the whole formula is anchored.
   PATTERNS = {
-    "VERSION" => '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)',
-    "COMMIT" => "[0-9a-f]{40}",
-    "COMMIT_TIME" => "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+    "VERSION"      => '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)',
+    "COMMIT"       => "[0-9a-f]{40}",
+    "COMMIT_TIME"  => "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
     "AMD64_SHA256" => "[0-9a-f]{64}",
     "ARM64_SHA256" => "[0-9a-f]{64}",
-    "AMD64_URL" => 'https://github\.com/abigotado/agent-clis/releases/download/[A-Za-z0-9._~%/-]+',
-    "ARM64_URL" => 'https://github\.com/abigotado/agent-clis/releases/download/[A-Za-z0-9._~%/-]+',
+    "AMD64_URL"    => 'https://github\.com/abigotado/agent-clis/releases/download/[A-Za-z0-9._~%/-]+',
+    "ARM64_URL"    => 'https://github\.com/abigotado/agent-clis/releases/download/[A-Za-z0-9._~%/-]+',
   }.freeze
 
   YOUTRACK_PATH = "Formula/youtrack-agent-cli.rb".b.freeze
   REGULAR_MODE = "100644"
-  RAW_RECORD = /\G:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMTUX])\x00([^\x00]+)\x00/n.freeze
-  TREE_RECORD = /\G([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t([^\x00]+)\x00/n.freeze
-  FORMULA_PATH = %r{\AFormula/[^/]+\.rb\z}n.freeze
+  RAW_RECORD = /\G:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMTUX])\x00([^\x00]+)\x00/n
+  TREE_RECORD = /\G([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t([^\x00]+)\x00/n
+  FORMULA_PATH = %r{\AFormula/[^/]+\.rb\z}n
   LISTED_RECORDS = 20
 
   module_function
@@ -84,7 +84,7 @@ module YoutrackFormula
     pos = 0
     while pos < bytes.bytesize
       match = RAW_RECORD.match(bytes, pos)
-      raise Error, "unparseable raw diff at byte #{pos}" unless match && match.begin(0) == pos
+      raise Error, "unparseable raw diff at byte #{pos}" if match.nil? || match.begin(0) != pos
 
       records << {
         old_mode: match[1], new_mode: match[2], old_sha: match[3], new_sha: match[4],
@@ -105,7 +105,7 @@ module YoutrackFormula
     pos = 0
     while pos < bytes.bytesize
       match = TREE_RECORD.match(bytes, pos)
-      raise Error, "unparseable tree listing at byte #{pos}" unless match && match.begin(0) == pos
+      raise Error, "unparseable tree listing at byte #{pos}" if match.nil? || match.begin(0) != pos
 
       mode, type, _sha, path = match.captures
       paths << path if mode == REGULAR_MODE && type == "blob" && FORMULA_PATH.match?(path)
@@ -122,15 +122,22 @@ module YoutrackFormula
     end
     paths = records.map { |r| r[:path].b }
     return "generated" if modified && paths == [YOUTRACK_PATH]
-    return "unrelated" if modified && !paths.empty? && paths.none?(YOUTRACK_PATH) && paths.all? { |path| base.include?(path) }
 
-    listed = records.first(LISTED_RECORDS).map { |r| "#{r[:status]} #{r[:old_mode]}>#{r[:new_mode]} #{r[:path].b.inspect}" }
-    listed << "... #{records.length - LISTED_RECORDS} more" if records.length > LISTED_RECORDS
-    raise Error, "manual change: the operator reviews this PR by hand; diff: #{listed.empty? ? 'empty' : listed.join('; ')}"
+    known = paths.all? { |path| base.include?(path) }
+    return "unrelated" if modified && !paths.empty? && paths.none?(YOUTRACK_PATH) && known
+
+    listed = records.first(LISTED_RECORDS).map do |r|
+      shown_path = r[:path].b.inspect
+      "#{r[:status]} #{r[:old_mode]}>#{r[:new_mode]} #{shown_path}"
+    end
+    more = records.length - LISTED_RECORDS
+    listed << "... #{more} more" if more.positive?
+    diff = listed.empty? ? "empty" : listed.join("; ")
+    raise Error, "manual change: the operator reviews this PR by hand; diff: #{diff}"
   end
 
   def classify(text, template, allow_source: true)
-    raise Error, "formula must be a string" unless text.is_a?(String) && template.is_a?(String)
+    raise Error, "formula must be a string" if !text.is_a?(String) || !template.is_a?(String)
 
     text = text.b
     if Digest::SHA256.hexdigest(text) == SOURCE_FORMULA_SHA256
@@ -143,7 +150,10 @@ module YoutrackFormula
     raise Error, "formula does not match the template" unless match
 
     values = OUTPUT_KEYS.to_h { |key| [key, match[key]] }
-    raise Error, "commit time is not a valid UTC time: #{match['commit_time'].inspect}" unless valid_time?(match["commit_time"])
+    unless valid_time?(match["commit_time"])
+      raise Error,
+            "commit time is not a valid UTC time: #{match["commit_time"].inspect}"
+    end
 
     version = values["version"]
     %w[arm64 amd64].each { |arch| check_url(values["#{arch}_url"], version, arch) }
@@ -156,10 +166,10 @@ module YoutrackFormula
     parts = template.split(TOKEN, -1)
     used = parts.each_slice(2).filter_map { |_, token| token }
     unknown = used.uniq - TOKENS
-    raise Error, "template uses unknown tokens: #{unknown.join(', ')}" unless unknown.empty?
+    raise Error, "template uses unknown tokens: #{unknown.join(", ")}" unless unknown.empty?
 
     missing = TOKENS - used
-    raise Error, "template does not use the tokens: #{missing.join(', ')}" unless missing.empty?
+    raise Error, "template does not use the tokens: #{missing.join(", ")}" unless missing.empty?
 
     seen = {}
     source = parts.each_with_index.map do |part, index|
@@ -197,20 +207,21 @@ module YoutrackFormula
     allowed = [tag, tag.sub("/", "%2F")].map { |segment| "#{URL_PREFIX}#{segment}/#{asset}" }
     return if allowed.include?(url)
 
-    raise Error, "#{arch} url must be #{allowed.join(' or ')}, got #{url.inspect}"
+    raise Error, "#{arch} url must be #{allowed.join(" or ")}, got #{url.inspect}"
   end
 
   def main(argv, out: $stdout)
     result =
       case argv.first
       when "pr"
-        return usage unless argv.length == 5
+        return usage if argv.length != 5
 
         records = parse_raw_diff(File.binread(argv[1]))
         cls = gate(records, parse_base_formulae(File.binread(argv[2])))
-        { "class" => cls }.merge(classify(File.binread(argv[3]), File.binread(argv[4]), allow_source: cls == "unrelated"))
+        { "class" => cls }.merge(classify(File.binread(argv[3]), File.binread(argv[4]),
+                                          allow_source: cls == "unrelated"))
       when "push"
-        return usage unless argv.length == 3
+        return usage if argv.length != 3
 
         { "class" => "push" }.merge(classify(File.binread(argv[1]), File.binread(argv[2]), allow_source: true))
       else
@@ -229,8 +240,8 @@ module YoutrackFormula
   end
 
   def usage
-    warn "usage: check-youtrack-formula.rb pr DIFF_FILE LSTREE_FILE FORMULA_FILE TEMPLATE_FILE\n" \
-         "       check-youtrack-formula.rb push FORMULA_FILE TEMPLATE_FILE"
+    warn "usage: check-youtrack-formula.rb pr DIFF_FILE LSTREE_FILE FORMULA_FILE TEMPLATE_FILE\n       " \
+         "check-youtrack-formula.rb push FORMULA_FILE TEMPLATE_FILE"
     1
   end
 end
