@@ -4,8 +4,8 @@
 class SlackAgentCli < Formula
   desc "Provider-neutral Slack CLI with native macOS Keychain storage"
   homepage "https://github.com/abigotado/slack-agent-cli"
-  url "https://github.com/abigotado/slack-agent-cli/releases/download/v0.4.0/slack-agent-cli-0.4.0.tar.gz"
-  sha256 "dcf527a9f13a2b0f678290480c3eb2f2a8a57486bcaf82e0caf532c17a8b52f9"
+  url "https://github.com/abigotado/slack-agent-cli/releases/download/v0.5.0/slack-agent-cli-0.5.0.tar.gz"
+  sha256 "a1fea07d59c3a6024019a8c64c1ae0403f76d7542e41bf2a8bd47293f7e1b683"
   license "MIT"
 
   depends_on "go" => :build
@@ -74,7 +74,7 @@ class SlackAgentCli < Formula
     assert version_response["ok"]
     assert_equal 1, version_response["v"]
     assert_equal "v#{version}", version_response.dig("data", "version")
-    assert_equal "6f04a82a7683d8d49069459b99083eb56b3a2074", version_response.dig("data", "commit")
+    assert_equal "648e7e68ffeb31749d97748e51e6b295dc47e804", version_response.dig("data", "commit")
 
     workflow_help = shell_output("#{bin}/slack-agent-cli workflow --help")
     assert_match "Exact user-requested Slack reads and approved sends", workflow_help
