@@ -11,8 +11,137 @@ permissions:
   contents: read
 
 jobs:
+  classify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      class: ${{ steps.youtrack.outputs.class }}
+      mode: ${{ steps.youtrack.outputs.mode }}
+      version: ${{ steps.youtrack.outputs.version }}
+      arm64_url: ${{ steps.youtrack.outputs.arm64_url }}
+      arm64_sha256: ${{ steps.youtrack.outputs.arm64_sha256 }}
+      amd64_url: ${{ steps.youtrack.outputs.amd64_url }}
+      amd64_sha256: ${{ steps.youtrack.outputs.amd64_sha256 }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # Default deny. TAP_TOKEN can merge any green pull request, so this check is
+      # the only gate. A pull request into main passes only when its diff against
+      # the base is one modification of Formula/youtrack-agent-cli.rb (generated)
+      # or modifications of other formulae already in the base tree (unrelated);
+      # every other diff fails as a manual change. Paths are compared byte-exact, so
+      # Homebrew's resolver routes and APFS name folding need no modelling. The
+      # script, its test and the template come from the base commit, so a pull
+      # request cannot loosen the check that judges it. A pull request into any
+      # other branch fails, because its base is a branch the author controls and a
+      # later switch of the base to main reruns nothing.
+      - name: Classify the youtrack-agent-cli formula
+        id: youtrack
+        if: inputs.formula == 'youtrack-agent-cli'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          script=.github/scripts/check-youtrack-formula
+          template=.github/templates/youtrack-agent-cli.rb.tmpl
+          formula_path=Formula/youtrack-agent-cli.rb
+          reported=
+          fail() {
+            reported=1
+            echo "::error::$1" >&2
+            printf '### youtrack-agent-cli formula check failed\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          trap 'status=$?; if [ "$status" -ne 0 ] && [ -z "$reported" ]; then printf "### youtrack-agent-cli formula check failed\n\nexit status %s; see the step log\n" "$status" >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
+          # The script's stderr carries the reason, including the manual change
+          # message; show it in the log and in the step summary.
+          ruby_failed() {
+            cat "$RUNNER_TEMP/classify-error" >&2
+            reported=1
+            {
+              printf '### youtrack-agent-cli formula check failed\n\n```\n'
+              cat "$RUNNER_TEMP/classify-error"
+              printf '```\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
+                fail "the youtrack-agent-cli formula is checked only in pull requests into ${DEFAULT_BRANCH}"
+              fi
+              if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+                fail "the pull request base and head are not full commit ids"
+              fi
+              HEAD_SHA="$(git rev-parse HEAD)"
+              if [ "$HEAD_SHA" != "$GITHUB_SHA" ]; then
+                fail "the checked-out commit is not the commit this run was started for"
+              fi
+              git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
+              # The checked-out merge commit must join exactly this base and this head.
+              commit="$(git cat-file -p HEAD)"
+              header="$(sed '/^$/q' <<< "$commit")"
+              parents="$(grep '^parent ' <<< "$header" || true)"
+              if [ "$parents" != "$(printf 'parent %s\nparent %s' "$BASE_SHA" "$PR_HEAD_SHA")" ]; then
+                fail "the checked-out commit is not the merge of the pull request head into its base"
+              fi
+              if git cat-file -e "$BASE_SHA:$script.rb" 2> /dev/null; then
+                git show "$BASE_SHA:$script.rb" > "$RUNNER_TEMP/check-youtrack-formula.rb"
+                git show "$BASE_SHA:${script}_test.rb" > "$RUNNER_TEMP/check-youtrack-formula_test.rb"
+                git show "$BASE_SHA:$template" > "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl"
+                ruby "$RUNNER_TEMP/check-youtrack-formula_test.rb"
+                git -c core.quotepath=off diff --raw -z --no-renames --no-relative --no-abbrev --no-ext-diff --no-textconv "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/diff"
+                git ls-tree -z "$BASE_SHA" Formula/ > "$RUNNER_TEMP/base-formulae"
+                # A deleted file reads as empty here; the gate refuses the deletion first.
+                git cat-file blob "$HEAD_SHA:$formula_path" > "$RUNNER_TEMP/formula" || : > "$RUNNER_TEMP/formula"
+                ruby "$RUNNER_TEMP"/check-youtrack-formula.rb pr "$RUNNER_TEMP/diff" "$RUNNER_TEMP/base-formulae" "$RUNNER_TEMP/formula" "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl" > "$RUNNER_TEMP/classify-output" 2> "$RUNNER_TEMP/classify-error" || ruby_failed
+              else
+                # Only the pull request that adds the gate has a base without it. The
+                # literal below is the gate's own invocation, so a base workflow that
+                # contains it already has the gate and must not take this branch.
+                base_workflow="$(git show "$BASE_SHA:.github/workflows/formula-check.yaml")"
+                if grep -qF -- 'check-youtrack-formula.rb pr' <<< "$base_workflow"; then
+                  fail "the base has the gate workflow but not its script; refusing the bootstrap"
+                fi
+                echo "::warning::base commit has no classifier; using the checkout copy (only the PR that adds it)"
+                cp "$script.rb" "${script}_test.rb" "$RUNNER_TEMP/"
+                cp "$template" "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl"
+                ruby "$RUNNER_TEMP/check-youtrack-formula_test.rb"
+                git cat-file blob "$HEAD_SHA:$formula_path" > "$RUNNER_TEMP/formula"
+                ruby "$RUNNER_TEMP/check-youtrack-formula.rb" push "$RUNNER_TEMP/formula" "$RUNNER_TEMP/youtrack-agent-cli.rb.tmpl" > "$RUNNER_TEMP/classify-output" 2> "$RUNNER_TEMP/classify-error" || ruby_failed
+              fi
+              ;;
+            push)
+              # The tree is trusted main: every merged tree passed the gate above, so
+              # only the content is classified, to drive the signature job.
+              if [ "$GITHUB_REF" != refs/heads/main ]; then
+                fail "the youtrack-agent-cli formula is checked only on pushes to main"
+              fi
+              HEAD_SHA="$(git rev-parse HEAD)"
+              if [ "$HEAD_SHA" != "$GITHUB_SHA" ]; then
+                fail "the checked-out commit is not the commit this run was started for"
+              fi
+              ruby "${script}_test.rb"
+              git cat-file blob "$HEAD_SHA:$formula_path" > "$RUNNER_TEMP/formula"
+              ruby "$script.rb" push "$RUNNER_TEMP/formula" "$template" > "$RUNNER_TEMP/classify-output" 2> "$RUNNER_TEMP/classify-error" || ruby_failed
+              ;;
+            *)
+              fail "the youtrack-agent-cli formula is not checked on the ${GITHUB_EVENT_NAME} event"
+              ;;
+          esac
+          cat "$RUNNER_TEMP/classify-output" >> "$GITHUB_OUTPUT"
+
   formula:
+    needs: classify
     runs-on: macos-15
+    permissions:
+      contents: read
     env:
       FORMULA: ${{ inputs.formula }}
     steps:
@@ -32,6 +161,14 @@ jobs:
           brew style "Formula/${FORMULA}.rb"
           brew audit --strict --new --online "abigotado/tap/${FORMULA}"
           brew lgtm --online
+      - name: Fetch both architectures
+        if: inputs.formula == 'youtrack-agent-cli'
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew fetch --formula --arch arm "abigotado/tap/${FORMULA}"
+          brew fetch --formula --arch intel "abigotado/tap/${FORMULA}"
       - name: Install from source
         working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
         env:
@@ -42,3 +179,133 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew test "abigotado/tap/${FORMULA}"
+      - name: Verify the Developer ID signature
+        if: inputs.formula == 'youtrack-agent-cli' && needs.classify.outputs.mode != 'source'
+        env:
+          IDENTIFIER: dev.abigotado.youtrack-agent-cli
+          TEAM: 5XCS9FFW5Z
+          CERT_SHA1: 7B35C31607418A25A53010E73CB997C119F0A853
+        run: |
+          set -euo pipefail
+          brew=/opt/homebrew/bin/brew
+          test -x "$brew"
+          binary="$("$brew" --prefix)/opt/youtrack-agent-cli/bin/youtrack-agent-cli"
+          sha1="$(printf '%s' "$CERT_SHA1" | /usr/bin/tr 'A-F' 'a-f')"
+          requirement="identifier \"${IDENTIFIER}\" and anchor apple generic and certificate leaf = H\"${sha1}\""
+
+          details="$(/usr/bin/codesign -dvv "$binary" 2>&1)"
+          printf '%s\n' "$details" | /usr/bin/grep -Fx "Identifier=${IDENTIFIER}"
+          printf '%s\n' "$details" | /usr/bin/grep -Fx "TeamIdentifier=${TEAM}"
+          printf '%s\n' "$details" | /usr/bin/grep -E '^CodeDirectory .*flags=0x[0-9a-f]+\(([^)]*,)?runtime(,[^)]*)?\)' > /dev/null
+          printf '%s\n' "$details" | /usr/bin/grep -E '^Timestamp=[^[:space:]]' > /dev/null
+
+          designated="$(/usr/bin/codesign -d -r- "$binary" 2>&1 | /usr/bin/grep -Ev '^$|^Executable=' || true)"
+          if [ "$(printf '%s\n' "$designated" | /usr/bin/wc -l | /usr/bin/tr -d ' ')" != "1" ]; then
+            echo "expected exactly one designated requirement line" >&2
+            exit 1
+          fi
+          if [ "${#designated}" -le 41 ]; then
+            echo "designated requirement too short" >&2
+            exit 1
+          fi
+          normalized="${designated:0:${#designated}-41}$(printf '%s' "${designated:${#designated}-41}" | /usr/bin/tr 'A-F' 'a-f')"
+          printf '%s\n' "$normalized" | /usr/bin/grep -Fxq "designated => ${requirement}"
+
+          empty_plist='<?xmlversion="1.0"encoding="UTF-8"?><!DOCTYPEplistPUBLIC"-//Apple//DTDPLIST1.0//EN""https://www.apple.com/DTDs/PropertyList-1.0.dtd"><plistversion="1.0"><dict/></plist>'
+          entitlements="$(/usr/bin/codesign -d --entitlements - "$binary" 2>/dev/null | /usr/bin/tr -d '[:space:]')"
+          case "$entitlements" in
+            "" | "[Dict]" | "$empty_plist") ;;
+            *) echo "unexpected entitlements" >&2; exit 1 ;;
+          esac
+
+          /usr/bin/codesign --verify --strict -R="${requirement}" "$binary"
+
+  # Downloads and verifies the release archives without a checkout or Homebrew,
+  # so no code from the pull request or from brew runs before the template match.
+  signature:
+    needs: classify
+    if: inputs.formula == 'youtrack-agent-cli' && needs.classify.outputs.mode != 'source'
+    runs-on: macos-15
+    permissions:
+      contents: read
+    env:
+      ARM64_URL: ${{ needs.classify.outputs.arm64_url }}
+      ARM64_SHA256: ${{ needs.classify.outputs.arm64_sha256 }}
+      AMD64_URL: ${{ needs.classify.outputs.amd64_url }}
+      AMD64_SHA256: ${{ needs.classify.outputs.amd64_sha256 }}
+      IDENTIFIER: dev.abigotado.youtrack-agent-cli
+      TEAM: 5XCS9FFW5Z
+      CERT_SHA1: 7B35C31607418A25A53010E73CB997C119F0A853
+    steps:
+      - name: Verify the release archives and the Developer ID signatures
+        run: |
+          set -euo pipefail
+          sha1="$(printf '%s' "$CERT_SHA1" | /usr/bin/tr 'A-F' 'a-f')"
+          requirement="identifier \"${IDENTIFIER}\" and anchor apple generic and certificate leaf = H\"${sha1}\""
+          expected_entries="$(printf '%s\n' LICENSE README.md youtrack-agent-cli)"
+
+          check_signature() {
+            local binary="$1"
+            local details designated normalized entitlements
+
+            details="$(/usr/bin/codesign -dvv "$binary" 2>&1)"
+            printf '%s\n' "$details" | /usr/bin/grep -Fx "Identifier=${IDENTIFIER}"
+            printf '%s\n' "$details" | /usr/bin/grep -Fx "TeamIdentifier=${TEAM}"
+            printf '%s\n' "$details" | /usr/bin/grep -E '^CodeDirectory .*flags=0x[0-9a-f]+\(([^)]*,)?runtime(,[^)]*)?\)' > /dev/null
+            printf '%s\n' "$details" | /usr/bin/grep -E '^Timestamp=[^[:space:]]' > /dev/null
+
+            designated="$(/usr/bin/codesign -d -r- "$binary" 2>&1 | /usr/bin/grep -Ev '^$|^Executable=' || true)"
+            if [ "$(printf '%s\n' "$designated" | /usr/bin/wc -l | /usr/bin/tr -d ' ')" != "1" ]; then
+              echo "expected exactly one designated requirement line" >&2
+              return 1
+            fi
+            if [ "${#designated}" -le 41 ]; then
+              echo "designated requirement too short" >&2
+              return 1
+            fi
+            normalized="${designated:0:${#designated}-41}$(printf '%s' "${designated:${#designated}-41}" | /usr/bin/tr 'A-F' 'a-f')"
+            printf '%s\n' "$normalized" | /usr/bin/grep -Fxq "designated => ${requirement}"
+
+            empty_plist='<?xmlversion="1.0"encoding="UTF-8"?><!DOCTYPEplistPUBLIC"-//Apple//DTDPLIST1.0//EN""https://www.apple.com/DTDs/PropertyList-1.0.dtd"><plistversion="1.0"><dict/></plist>'
+            entitlements="$(/usr/bin/codesign -d --entitlements - "$binary" 2>/dev/null | /usr/bin/tr -d '[:space:]')"
+            case "$entitlements" in
+              "" | "[Dict]" | "$empty_plist") ;;
+              *) echo "unexpected entitlements" >&2; return 1 ;;
+            esac
+
+            /usr/bin/codesign --verify --strict -R="${requirement}" "$binary"
+          }
+
+          verify_arch() {
+            local arch="$1" url="$2" sha256="$3" lipo_arch="$4"
+            local archive="${RUNNER_TEMP}/${arch}.tar.gz"
+            local dir="${RUNNER_TEMP}/${arch}"
+            local actual
+
+            /usr/bin/curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 5 --output "$archive" "$url"
+            actual="$(/usr/bin/shasum -a 256 "$archive" | /usr/bin/cut -d ' ' -f 1)"
+            if [ "$actual" != "$sha256" ]; then
+              echo "${arch} archive sha256 mismatch" >&2
+              return 1
+            fi
+
+            if [ "$(/usr/bin/tar -tzf "$archive" | LC_ALL=C /usr/bin/sort)" != "$expected_entries" ]; then
+              echo "${arch} archive entries are not exactly LICENSE, README.md and youtrack-agent-cli" >&2
+              return 1
+            fi
+            if [ "$(/usr/bin/tar -tvzf "$archive" | /usr/bin/cut -c1 | /usr/bin/sort -u)" != "-" ]; then
+              echo "${arch} archive holds entries that are not regular files" >&2
+              return 1
+            fi
+            mkdir -m 700 "$dir"
+            /usr/bin/tar -xzf "$archive" -C "$dir"
+
+            check_signature "${dir}/youtrack-agent-cli"
+            if [ "$(/usr/bin/lipo -archs "${dir}/youtrack-agent-cli")" != "$lipo_arch" ]; then
+              echo "${arch} binary is not ${lipo_arch}" >&2
+              return 1
+            fi
+          }
+
+          verify_arch arm64 "$ARM64_URL" "$ARM64_SHA256" arm64
+          verify_arch amd64 "$AMD64_URL" "$AMD64_SHA256" x86_64
