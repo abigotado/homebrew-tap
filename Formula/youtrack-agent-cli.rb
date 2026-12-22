@@ -1,110 +1,34 @@
 # frozen_string_literal: true
 
-# Homebrew Formula for the standard macOS YouTrack CLI.
+# Homebrew Formula for the standard macOS YouTrack CLI: the Developer ID signed
+# binary of a GitHub release. Rendered by .github/scripts/render-tap-formula.rb.
 class YoutrackAgentCli < Formula
   desc "Agent-first JetBrains YouTrack CLI with native macOS Keychain storage"
-  homepage "https://github.com/abigotado/agent-clis"
-  url "https://github.com/abigotado/agent-clis/archive/refs/tags/youtrack-agent-cli/v0.12.0.tar.gz"
-  sha256 "d35a63cdd511307860a354164e4aec69110ed2508bdecc9bf245e02fafeafcc3"
+  homepage "https://github.com/abigotado/agent-clis/tree/main/youtrack-agent-cli"
+  version "0.13.0"
   license "MIT"
 
-  livecheck do
-    url :stable
-    regex(%r{^youtrack-agent-cli/v?(\d+(?:\.\d+)+)$}i)
-  end
+  depends_on macos: :ventura
 
-  depends_on "go" => :build
-  depends_on :macos
+  on_macos do
+    on_arm do
+      url "https://github.com/abigotado/agent-clis/releases/download/youtrack-agent-cli/v0.13.0/youtrack-agent-cli_0.13.0_darwin_arm64.tar.gz"
+      sha256 "3bc453e482df4e4ea60677740ef1f27fe7a68dc35caed4f31cb7f1bf3c82c6c5"
+    end
 
-  resource "github.com/creack/pty" do
-    url "https://proxy.golang.org/github.com/creack/pty/@v/v1.1.24.zip"
-    sha256 "754e25253e76a5583b80d57d3add3afe68fc4d9f2a490968a9d1eda8c8fd8815"
-  end
+    on_intel do
+      url "https://github.com/abigotado/agent-clis/releases/download/youtrack-agent-cli/v0.13.0/youtrack-agent-cli_0.13.0_darwin_amd64.tar.gz"
+      sha256 "2445ad5661fc614ae1cc596a2df32431447da3344e8ee736bf17823b6f515279"
+    end
 
-  resource "github.com/inconshreveable/mousetrap" do
-    url "https://proxy.golang.org/github.com/inconshreveable/mousetrap/@v/v1.1.0.zip"
-    sha256 "526674de624d7db108cfe7653ef110ccdfd97bc85026254224815567928ed243"
-  end
-
-  resource "github.com/spf13/cobra" do
-    url "https://proxy.golang.org/github.com/spf13/cobra/@v/v1.10.2.zip"
-    sha256 "a00aae6fcd631e0fde52c98604452ff70e1b73c3b8a560d68db15aff5e26872d"
-  end
-
-  resource "github.com/spf13/pflag" do
-    url "https://proxy.golang.org/github.com/spf13/pflag/@v/v1.0.10.zip"
-    sha256 "a246b8c9d3daa87d6c634cdfee1bdf7fa53d5817eeef4fa0c6da43edd12de4ca"
-  end
-
-  resource "golang.org/x/sys" do
-    url "https://proxy.golang.org/golang.org/x/sys/@v/v0.49.0.zip"
-    sha256 "e73a06591ca0d7016ce3ccb45c36a8ed7128468aecc1a357f94d815c760c6b31"
-  end
-
-  resource "golang.org/x/term" do
-    url "https://proxy.golang.org/golang.org/x/term/@v/v0.47.0.zip"
-    sha256 "d990d5ab94dfa41ba980645b721bba7490064337a01bb03e6cacace70e8df0bf"
+    livecheck do
+      url "https://github.com/abigotado/agent-clis.git"
+      regex(%r{^youtrack-agent-cli/v?(\d+(?:\.\d+)+)$}i)
+    end
   end
 
   def install
-    ENV["CGO_ENABLED"] = "1"
-    ENV["GOPROXY"] = "off"
-    ENV["GOSUMDB"] = "off"
-    ENV["GOTOOLCHAIN"] = "local"
-    ENV["GOWORK"] = "off"
-    ENV["GOFLAGS"] = "-mod=vendor -trimpath"
-    resource("github.com/creack/pty").stage do
-      (buildpath/"youtrack-agent-cli/vendor/github.com/creack/pty").install Pathname("creack/pty@v1.1.24").children
-    end
-    resource("github.com/inconshreveable/mousetrap").stage do
-      module_root = Pathname("inconshreveable/mousetrap@v1.1.0")
-      (buildpath/"youtrack-agent-cli/vendor/github.com/inconshreveable/mousetrap").install module_root.children
-    end
-    resource("github.com/spf13/cobra").stage do
-      (buildpath/"youtrack-agent-cli/vendor/github.com/spf13/cobra").install Pathname("spf13/cobra@v1.10.2").children
-    end
-    resource("github.com/spf13/pflag").stage do
-      (buildpath/"youtrack-agent-cli/vendor/github.com/spf13/pflag").install Pathname("spf13/pflag@v1.0.10").children
-    end
-    resource("golang.org/x/sys").stage do
-      (buildpath/"youtrack-agent-cli/vendor/golang.org/x/sys").install Pathname("x/sys@v0.49.0").children
-    end
-    resource("golang.org/x/term").stage do
-      (buildpath/"youtrack-agent-cli/vendor/golang.org/x/term").install Pathname("x/term@v0.47.0").children
-    end
-    (buildpath/"youtrack-agent-cli/vendor/modules.txt").write <<~EOS
-      # github.com/creack/pty v1.1.24
-      ## explicit; go 1.18
-      github.com/creack/pty
-      # github.com/inconshreveable/mousetrap v1.1.0
-      ## explicit; go 1.18
-      github.com/inconshreveable/mousetrap
-      # github.com/spf13/cobra v1.10.2
-      ## explicit; go 1.15
-      github.com/spf13/cobra
-      # github.com/spf13/pflag v1.0.10
-      ## explicit; go 1.12
-      github.com/spf13/pflag
-      # golang.org/x/sys v0.49.0
-      ## explicit; go 1.25.0
-      golang.org/x/sys/plan9
-      golang.org/x/sys/unix
-      golang.org/x/sys/windows
-      # golang.org/x/term v0.47.0
-      ## explicit; go 1.25.0
-      golang.org/x/term
-    EOS
-    commit = "854bd0f89cbec648470d5c35659b2ec7277273e2"
-    commit_time = "2026-11-13T19:00:45Z"
-    ldflags = %W[
-      -X github.com/abigotado/agent-clis/youtrack-agent-cli/internal/cli.releaseVersion=v#{version}
-      -X github.com/abigotado/agent-clis/youtrack-agent-cli/internal/cli.releaseCommit=#{commit}
-      -X github.com/abigotado/agent-clis/youtrack-agent-cli/internal/cli.releaseCommitTime=#{commit_time}
-    ].join(" ")
-    cd "youtrack-agent-cli" do
-      system "go", "build", *std_go_args(output: bin/"youtrack-agent-cli", ldflags: ldflags),
-             "./cmd/youtrack-agent-cli"
-    end
+    bin.install "youtrack-agent-cli"
   end
 
   test do
@@ -114,8 +38,8 @@ class YoutrackAgentCli < Formula
     version_response = JSON.parse(shell_output(version_command))
     assert version_response["ok"]
     assert_equal "v#{version}", version_response.dig("data", "version")
-    assert_equal "854bd0f89cbec648470d5c35659b2ec7277273e2", version_response.dig("data", "commit")
-    assert_equal "2026-11-13T19:00:45Z", version_response.dig("data", "commit_time")
+    assert_equal "a9e04643d884bfd7ba29b2a9f63704d07bcb57fb", version_response.dig("data", "commit")
+    assert_equal "2026-12-15T17:22:35Z", version_response.dig("data", "commit_time")
 
     contract_response = JSON.parse(shell_output("#{bin}/youtrack-agent-cli contract -o json"))
     assert contract_response["ok"]
@@ -216,5 +140,24 @@ class YoutrackAgentCli < Formula
 
     binary = File.binread(bin/"youtrack-agent-cli")
     refute_match "/usr/bin/security", binary
+
+    signed = "#{bin}/youtrack-agent-cli"
+    details = shell_output("/usr/bin/codesign -dvv #{signed} 2>&1").lines.map(&:chomp)
+    assert_includes details, "Identifier=dev.abigotado.youtrack-agent-cli"
+    assert_includes details, "TeamIdentifier=5XCS9FFW5Z"
+    assert_match(/^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*\bruntime\b[^)]*\)/, details.join("\n"))
+    assert_match(/^Timestamp=\S/, details.join("\n"))
+
+    requirement = [
+      'identifier "dev.abigotado.youtrack-agent-cli"',
+      "and anchor apple generic",
+      'and certificate leaf = H"7b35c31607418a25a53010e73cb997c119f0a853"',
+    ].join(" ")
+    designated = shell_output("/usr/bin/codesign -d -r- #{signed} 2>&1").lines.map(&:chomp)
+    designated.reject! { |line| line.empty? || line.start_with?("Executable=") }
+    assert_equal 1, designated.length
+    assert_equal "designated => #{requirement}", designated.first.sub(/[0-9A-Fa-f]{40}"\z/, &:downcase)
+
+    system "/usr/bin/codesign", "--verify", "--strict", "-R=#{requirement}", signed
   end
 end
