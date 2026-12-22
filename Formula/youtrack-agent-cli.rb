@@ -5,20 +5,20 @@
 class YoutrackAgentCli < Formula
   desc "Agent-first JetBrains YouTrack CLI with native macOS Keychain storage"
   homepage "https://github.com/abigotado/agent-clis/tree/main/youtrack-agent-cli"
-  version "0.13.0"
+  version "0.13.1"
   license "MIT"
 
   depends_on macos: :ventura
 
   on_macos do
     on_arm do
-      url "https://github.com/abigotado/agent-clis/releases/download/youtrack-agent-cli/v0.13.0/youtrack-agent-cli_0.13.0_darwin_arm64.tar.gz"
-      sha256 "3bc453e482df4e4ea60677740ef1f27fe7a68dc35caed4f31cb7f1bf3c82c6c5"
+      url "https://github.com/abigotado/agent-clis/releases/download/youtrack-agent-cli/v0.13.1/youtrack-agent-cli_0.13.1_darwin_arm64.tar.gz"
+      sha256 "c3e700a50141fe1c9cc67b1ec76723d177911e9b4a7862b51726a152955c9da1"
     end
 
     on_intel do
-      url "https://github.com/abigotado/agent-clis/releases/download/youtrack-agent-cli/v0.13.0/youtrack-agent-cli_0.13.0_darwin_amd64.tar.gz"
-      sha256 "2445ad5661fc614ae1cc596a2df32431447da3344e8ee736bf17823b6f515279"
+      url "https://github.com/abigotado/agent-clis/releases/download/youtrack-agent-cli/v0.13.1/youtrack-agent-cli_0.13.1_darwin_amd64.tar.gz"
+      sha256 "76856efcf86e21e76ce9f19adcbbdd9ec0143664f14d20c96f0a185c6241db12"
     end
 
     livecheck do
@@ -38,8 +38,8 @@ class YoutrackAgentCli < Formula
     version_response = JSON.parse(shell_output(version_command))
     assert version_response["ok"]
     assert_equal "v#{version}", version_response.dig("data", "version")
-    assert_equal "a9e04643d884bfd7ba29b2a9f63704d07bcb57fb", version_response.dig("data", "commit")
-    assert_equal "2026-12-15T17:22:35Z", version_response.dig("data", "commit_time")
+    assert_equal "c625d69e24f5ed72becd6ab576eee8a2b8862a06", version_response.dig("data", "commit")
+    assert_equal "2026-12-22T15:41:34Z", version_response.dig("data", "commit_time")
 
     contract_response = JSON.parse(shell_output("#{bin}/youtrack-agent-cli contract -o json"))
     assert contract_response["ok"]
